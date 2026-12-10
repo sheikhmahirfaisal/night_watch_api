@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.env
+# System files
+.bash_logout
+.bashrc
+.profile
+.config/
+mnt/
+.git/
+# Claude specific files
+.claude/
+sessions/
