@@ -197,6 +197,12 @@ class TestCompilationFailed:
 class TestCaching:
     """Test rule caching behavior."""
 
+    @pytest.fixture(autouse=True)
+    def clear_cache(self):
+        _RULE_CACHE.clear()
+        yield
+        _RULE_CACHE.clear()
+
     def test_cache_initial_empty(self):
         """Cache starts empty."""
         assert len(_RULE_CACHE) == 0

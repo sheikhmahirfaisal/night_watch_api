@@ -5,10 +5,15 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.session_manager import session_manager
-from app.schemas import validate_payload, canonical_json
+from app.schemas import validate_payload
 
 
 app = FastAPI(title="Night Watch Fraud Rule Engine", version="1.0.0")
+
+
+def _reject_json_constant(val: str) -> Any:
+    """Reject non-standard JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"Invalid JSON constant: {val}")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -40,36 +45,33 @@ async def decide(request: Request) -> Response:
     Main decision endpoint.
     Parses raw request body manually for full error control.
     """
-    # Read raw body
     body_bytes = await request.body()
 
-    # Parse JSON manually
     try:
-        payload = json.loads(body_bytes.decode("utf-8"))
-    except json.JSONDecodeError:
+        payload = json.loads(
+            body_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return JSONResponse(
             status_code=400,
             content={"error": "MALFORMED_JSON"}
         )
 
-    # Top-level must be a JSON object (dict)
     if not isinstance(payload, dict):
         return JSONResponse(
             status_code=400,
             content={"error": "MALFORMED_JSON"}
         )
 
-    # Validate payload
     validation_err = validate_payload(payload)
     if validation_err:
-        # Parse error code (may contain field name after colon)
         code = validation_err.split(":")[0] if ":" in validation_err else validation_err
         return JSONResponse(
             status_code=400,
             content={"error": code}
         )
 
-    # Process through session manager (handles sequencing, duplicates, etc.)
     session_id = payload["session_id"]
     status_code, response_body = await session_manager.process_event(session_id, payload)
 
@@ -78,10 +80,6 @@ async def decide(request: Request) -> Response:
         content=response_body
     )
 
-
-# ──────────────────────────────────────────────────────────────────────
-# For testing: expose session manager
-# ──────────────────────────────────────────────────────────────────────
 
 def get_session_manager():
     """Expose session manager for testing."""

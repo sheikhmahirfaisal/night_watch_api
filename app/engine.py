@@ -1,16 +1,25 @@
 """
-Rule engine for Night Watch fraud rule language - Step 3.
+Rule engine for Night Watch fraud rule language.
 
 Implements:
-- Compiled rule AST with strict operator semantics
-- Rule evaluation order & combining matched rules
-- Exact 7-step bank decision pipeline
-- ANALYST_VERDICT mechanics
+- Compiled rule AST with strict operator semantics (Rule Language §1.3-1.4)
+- Rule evaluation order & combining matched rules (Rule Language §1.2)
+- Exact 7-step bank decision pipeline (Problem Statement §10.2)
+- ANALYST_VERDICT mechanics (Problem Statement §10.4)
 """
 
-from typing import Any, Dict, List, Optional, Set, Tuple
-from datetime import datetime, timedelta, date
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import unicodedata
+
+from app.features import (
+    VALID_BUILTIN_FACTS,
+    VALID_EVENT_FIELDS,
+    VALID_FEATURES,
+    compute_builtin_facts,
+    compute_features_for_event,
+    get_event_field,
+    to_dhaka_ts,
+)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -19,9 +28,7 @@ import unicodedata
 
 def strict_eq(a: Any, b: Any) -> bool:
     """Strict equality: False if bool/int type mismatch, else type(a) is type(b) and a == b."""
-    a_is_bool = isinstance(a, bool)
-    b_is_bool = isinstance(b, bool)
-    if a_is_bool != b_is_bool:
+    if isinstance(a, bool) != isinstance(b, bool):
         return False
     return type(a) is type(b) and a == b
 
@@ -40,78 +47,85 @@ def is_missing(x: Any) -> bool:
 # Condition evaluation
 # ──────────────────────────────────────────────────────────────────────
 
+def _resolve_fact_value(
+    fact_name: str,
+    facts: Dict[str, Any],
+    features: Dict[str, Any],
+    event: Optional[dict] = None,
+) -> Any:
+    """Resolve a fact/feature/event-field name to its value, or None if missing."""
+    if not isinstance(fact_name, str):
+        return None
+    if fact_name.startswith("event."):
+        path = fact_name[len("event."):]
+        if event is not None and path in VALID_EVENT_FIELDS:
+            return get_event_field(event, path)
+        if facts and fact_name in facts:
+            return facts[fact_name]
+        return None
+    if facts and fact_name in facts:
+        return facts[fact_name]
+    if features and fact_name in features:
+        return features[fact_name]
+    return None
+
+
 def eval_condition(
     condition: dict,
     facts: Dict[str, Any],
     features: Dict[str, Any],
+    event: Optional[dict] = None,
 ) -> bool:
     """
-    Evaluate a rule condition tree against facts and features.
+    Evaluate a rule condition tree against facts, features, and current event.
     Condition forms:
-    - {"all": [c1, ...]} -> all(...)
-    - {"any": [c1, ...]} -> any(...)
-    - {"not": c} -> not eval(c)
-    - {"fact": f, "op": op, "value": v}: applies operator to fact value
+    - {"all": [c1, ...]} -> all(...)  (empty list -> True)
+    - {"any": [c1, ...]} -> any(...)  (empty list -> False)
+    - {"not": c}         -> not eval(c)
+    - {"fact": f, "op": op, "value": v}
     """
     if not isinstance(condition, dict):
         return False
 
-    # Get the top-level key and its value
-    top_key = next(iter(condition.keys()))
-    top_val = condition[top_key]
-
-    # Retrieve op and value from the FULL condition dict (not from top_val which is just the fact name)
-    condition_op = condition.get("op")
-    condition_value = condition.get("value")
-
-    if top_key == "all":
-        # {"all": [c1, ...]} -> all(...)
-        # Empty list is True
-        if not isinstance(top_val, list):
+    if "all" in condition:
+        children = condition["all"]
+        if not isinstance(children, list):
             return False
-        return all(eval_condition(c, facts, features) for c in top_val)
+        return all(eval_condition(c, facts, features, event) for c in children)
 
-    if top_key == "any":
-        # {"any": [c1, ...]} -> any(...)
-        # Empty list is False
-        if not isinstance(top_val, list):
+    if "any" in condition:
+        children = condition["any"]
+        if not isinstance(children, list):
             return False
-        return any(eval_condition(c, facts, features) for c in top_val)
+        return any(eval_condition(c, facts, features, event) for c in children)
 
-    if top_key == "not":
-        # {"not": c} -> not eval(c)
-        if not isinstance(top_val, dict):
+    if "not" in condition:
+        child = condition["not"]
+        if not isinstance(child, dict):
             return False
-        return not eval_condition(top_val, facts, features)
+        return not eval_condition(child, facts, features, event)
 
-    if top_key == "fact":
-        # {"fact": "x", "op": "in", "value": [1, 2]}
-        # top_val is the fact name string "x"
-        fact_name = top_val
+    if "fact" in condition:
+        fact_name = condition["fact"]
+        op = condition.get("op")
+        fact_val = _resolve_fact_value(fact_name, facts, features, event)
 
-        # Look up fact value: check facts first, then features
-        fact_val = facts.get(fact_name) if facts and fact_name in facts else None
-        if fact_val is None:
-            fact_val = features.get(fact_name) if features and fact_name in features else None
+        # is_missing ignores value and returns True iff fact is missing/null
+        if op == "is_missing":
+            return is_missing(fact_val)
 
-        # Handle is_missing: for ALL OTHER operators, if fact value is None -> return False
-        # Including neq and not_in! A surrounding `not` then flips False to True.
+        # For all other operators, missing/null fact is False (even neq and not_in)
         if is_missing(fact_val):
             return False
 
-        # Get op and value from the full condition dict
-        if condition_op is None or condition_value is None:
+        if "value" not in condition or condition["value"] is None:
             return False
+        v = condition["value"]
 
-        op = condition_op
-        v = condition_value
-
-        # Type-specific operator handling
         if op == "eq":
             return strict_eq(fact_val, v)
 
         if op == "neq":
-            # If fact_val and v are different types (or bool mismatch), return False
             if isinstance(fact_val, bool) != isinstance(v, bool):
                 return False
             if type(fact_val) is not type(v):
@@ -119,7 +133,6 @@ def eval_condition(
             return fact_val != v
 
         if op in ("gt", "gte", "lt", "lte"):
-            # Both MUST be strict ints; else False
             if not is_strict_int(fact_val) or not is_strict_int(v):
                 return False
             if op == "gt":
@@ -132,57 +145,40 @@ def eval_condition(
                 return fact_val <= v
 
         if op == "in":
-            # v must be a list
             if not isinstance(v, list):
                 return False
-            # Empty list -> False
             if not v:
                 return False
             return any(strict_eq(fact_val, elem) for elem in v)
 
         if op == "not_in":
-            # v must be a list
             if not isinstance(v, list):
                 return False
-            # Empty list -> True
             if not v:
                 return True
-            # all(not strict_eq(fact_val, elem) for elem in v)
-            # elements of different types never equal fact_val
-            return all(
-                not strict_eq(fact_val, elem)
-                for elem in v
-            )
+            return all(not strict_eq(fact_val, elem) for elem in v)
 
         if op == "contains_any":
-            # fact_val must be str, v must be list of str
-            if not isinstance(fact_val, str):
+            if not isinstance(fact_val, str) or not isinstance(v, list):
                 return False
-            if not isinstance(v, list):
-                return False
-            # Empty list -> False
             if not v:
                 return False
-            # Normalize both fact_val and each element with NFC, lowercase
             norm_fact = unicodedata.normalize("NFC", fact_val).lower()
             for elem in v:
                 if not isinstance(elem, str):
-                    continue  # skip non-str elements
+                    continue
                 norm_elem = unicodedata.normalize("NFC", elem).lower()
-                # Return True if any element is a substring of normalized fact_val
                 if norm_elem in norm_fact:
                     return True
             return False
 
-        # Unknown operator -> False
         return False
 
-    # Unknown top-level key -> False
     return False
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Rule AST evaluation helpers
+# Rule AST helpers
 # ──────────────────────────────────────────────────────────────────────
 
 def collect_referenced_facts_and_features(
@@ -197,48 +193,32 @@ def collect_referenced_facts_and_features(
     if not isinstance(condition, dict):
         return facts_ref, features_ref
 
-    top_key = next(iter(condition.keys()))
-    top_val = condition[top_key]
-
-    if top_key == "fact":
-        fact_name = top_val  # the fact/feature name string
-        if "." in fact_name:
+    if "fact" in condition:
+        fact_name = condition["fact"]
+        if isinstance(fact_name, str):
             if fact_name.startswith("f."):
                 features_ref.add(fact_name)
             else:
                 facts_ref.add(fact_name)
-        else:
-            # Single field - default to facts
-            facts_ref.add(fact_name)
 
-    elif top_key == "all":
-        for item in top_val:
+    elif "all" in condition and isinstance(condition["all"], list):
+        for item in condition["all"]:
             if isinstance(item, dict):
-                _f, _ff = collect_referenced_facts_and_features(item, facts_ref, features_ref)
-                facts_ref.update(_f)
-                features_ref.update(_ff)
+                collect_referenced_facts_and_features(item, facts_ref, features_ref)
 
-    elif top_key == "any":
-        for item in top_val:
+    elif "any" in condition and isinstance(condition["any"], list):
+        for item in condition["any"]:
             if isinstance(item, dict):
-                _f, _ff = collect_referenced_facts_and_features(item, facts_ref, features_ref)
-                facts_ref.update(_f)
-                features_ref.update(_ff)
+                collect_referenced_facts_and_features(item, facts_ref, features_ref)
 
-    elif top_key == "not":
-        if isinstance(top_val, dict):
-            _f, _ff = collect_referenced_facts_and_features(top_val, facts_ref, features_ref)
-            facts_ref.update(_f)
-            features_ref.update(_ff)
+    elif "not" in condition and isinstance(condition["not"], dict):
+        collect_referenced_facts_and_features(condition["not"], facts_ref, features_ref)
 
     return facts_ref, features_ref
 
 
 def compile_rule(rule_dict: dict) -> dict:
-    """
-    Validate and normalize a rule dict.
-    Returns the compiled rule.
-    """
+    """Validate and normalize a pre-compiled rule dict."""
     if not isinstance(rule_dict, dict):
         raise ValueError("Rule must be a dict")
 
@@ -251,7 +231,7 @@ def compile_rule(rule_dict: dict) -> dict:
 
     then_decision = then.get("decision", "APPROVE") if isinstance(then, dict) else "APPROVE"
     then_reason = then.get("reason", "NONE") if isinstance(then, dict) else "NONE"
-    then_freeze = then.get("freeze", False) if isinstance(then, dict) else False
+    then_freeze = bool(then.get("freeze", False)) if isinstance(then, dict) and then_decision == "DECLINE" else False
 
     if not isinstance(when, dict):
         when = {"all": [when]} if when else {"all": []}
@@ -264,7 +244,7 @@ def compile_rule(rule_dict: dict) -> dict:
         "then": {
             "decision": then_decision,
             "reason": str(then_reason),
-            "freeze": bool(then_freeze),
+            "freeze": then_freeze,
         },
         "stop": bool(stop),
     }
@@ -283,20 +263,17 @@ class NightWatchEngine:
     def __init__(self, session):
         self.session = session
 
-    # ── Non-money event processing ──────────────────────────────────
-
     def process_non_money_event(self, event_type: str) -> dict:
         """Process non-money events: return ACK."""
-        if event_type in ("SESSION_START", "SESSION_END", "RULES_UPDATE",
-                          "LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET",
-                          "BENEFICIARY_ADD", "ANALYST_VERDICT"):
-            return {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-        return {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-
-    # ── Money-in events ─────────────────────────────────────────────
+        return {
+            "decision": "ACK",
+            "reason_codes": ["NONE"],
+            "matched_rules": [],
+            "actions": [],
+        }
 
     def process_money_in(self, event: dict) -> dict:
-        """Money-in: SALARY_CREDIT, REMITTANCE_IN - credit amount even if frozen."""
+        """Step 1: SALARY_CREDIT, REMITTANCE_IN - credit amount even if frozen."""
         account_id = event.get("account_id", "")
         amount = event.get("amount", 0)
 
@@ -305,153 +282,152 @@ class NightWatchEngine:
         self.session.balances[account_id] += amount
 
         new_bal = self.session.balances[account_id]
+        self.session.history.append(event)
+        if hasattr(self.session, "events_by_seq") and "seq" in event:
+            self.session.events_by_seq[event["seq"]] = event
+
         return {
             "decision": "APPROVE",
             "reason_codes": ["NONE"],
             "matched_rules": [],
             "actions": [],
             "balance_after": new_bal,
-            "explanation": "Money credited.",
+            "explanation": f"APPROVE incoming {event.get('type', 'CREDIT')} of {amount} Taka to {account_id}.",
         }
-
-    # ── Frozen account check ────────────────────────────────────────
 
     def check_frozen(self, account_id: str, amount: int, event: dict) -> Optional[dict]:
         """Step 2: Frozen account -> DECLINE with ACCOUNT_FROZEN."""
         if account_id in self.session.frozen_accounts:
-            new_bal = self.session.balances.get(account_id, 0)
+            current_bal = self.session.balances.get(account_id, 0)
+            self.session.history.append(event)
+            if hasattr(self.session, "events_by_seq") and "seq" in event:
+                self.session.events_by_seq[event["seq"]] = event
             return {
                 "decision": "DECLINE",
                 "reason_codes": ["ACCOUNT_FROZEN"],
                 "matched_rules": [],
                 "actions": [],
-                "balance_after": new_bal,
-                "explanation": "Declined because account is frozen.",
+                "balance_after": current_bal,
+                "explanation": f"DECLINE because account {account_id} is frozen.",
             }
         return None
 
-    # ── Insufficient funds check ────────────────────────────────────
-
     def check_insufficient_funds(self, account_id: str, amount: int, event: dict) -> Optional[dict]:
-        """Step 3: balance < amount -> DECLINE with INSUFFICIENT_FUNDS."""
+        """Step 3: Available balance < amount -> DECLINE with INSUFFICIENT_FUNDS."""
         current_bal = self.session.balances.get(account_id, 0)
         if current_bal < amount:
+            self.session.history.append(event)
+            if hasattr(self.session, "events_by_seq") and "seq" in event:
+                self.session.events_by_seq[event["seq"]] = event
             return {
                 "decision": "DECLINE",
                 "reason_codes": ["INSUFFICIENT_FUNDS"],
                 "matched_rules": [],
                 "actions": [],
                 "balance_after": current_bal,
-                "explanation": "Declined due to insufficient funds.",
+                "explanation": f"DECLINE due to insufficient funds on {account_id} (available={current_bal}, amount={amount}).",
             }
         return None
 
-    # ── Rule engine ─────────────────────────────────────────────────
-
-    def run_rule_engine(self, event: dict, enabled_rules: List[dict]) -> dict:
+    def run_rule_engine(
+        self,
+        event: dict,
+        rules_or_ruleset: Union[List[dict], dict],
+        default_outcome: Optional[dict] = None,
+    ) -> dict:
         """
-        Step 4: Run compiled rules against the event.
-        Returns dict with decision, reason_codes, matched_rules, should_freeze, facts.
+        Step 4: Evaluate enabled rules of the live ruleset against the event.
+        Returns decision, reason_codes, matched_rules, should_freeze, actions, facts.
         """
-        # 1. Collect all fact/feature names referenced in enabled rules' when trees
-        facts_ref: Set[str] = set()
-        features_ref: Set[str] = set()
-        for rule in enabled_rules:
-            compiled = compile_rule(rule)
-            cf, ffs = collect_referenced_facts_and_features(compiled["when"], set(), set())
-            facts_ref.update(cf)
-            features_ref.update(ffs)
+        if isinstance(rules_or_ruleset, dict):
+            raw_rules = rules_or_ruleset.get("rules", [])
+            if default_outcome is None:
+                default_outcome = rules_or_ruleset.get("default")
+        else:
+            raw_rules = rules_or_ruleset or []
 
-        # 2. Compute all referenced facts and features
-        from app.features import VALID_BUILTIN_FACTS, VALID_FEATURES
-
-        # Initialize facts dict
-        facts: Dict[str, Any] = {fn: None for fn in VALID_BUILTIN_FACTS}
-
-        # Populate facts from event data
-        ts = event.get("ts", "")
-        if ts:
-            from app.features import to_dhaka_ts, dhaka_date, date as dt_date
-            dt = to_dhaka_ts(ts)
-            facts["txn.hour"] = dt.hour
-
-            # counterparty.first_seen_days
-            cp = event.get("counterparty", {})
-            cp_first_seen = cp.get("first_seen")
-            if cp_first_seen:
-                event_date = dhaka_date(ts).date()
-                try:
-                    first_date = dt_date.fromisoformat(cp_first_seen)
-                    facts["counterparty.first_seen_days"] = (event_date - first_date).days
-                except (ValueError, AttributeError):
-                    facts["counterparty.first_seen_days"] = None
-
-            # counterparty.confirmed_fraud
-            cp_acc_id = cp.get("account_id") if cp else None
-            facts["counterparty.confirmed_fraud"] = cp_acc_id in self.session.confirmed_fraud_payees if cp_acc_id else False
-
-            # counterparty.is_new
-            facts["counterparty.is_new"] = cp_first_seen is None
-
-        # Initialize features dict
-        features: Dict[str, Any] = {fn: None for fn in VALID_FEATURES}
-
-        # 3. Evaluate all enabled rules in priority order
+        enabled_compiled = [
+            compile_rule(r)
+            for r in raw_rules
+            if r.get("enabled", True)
+        ]
         sorted_rules = sorted(
-            [r for r in enabled_rules if r.get("enabled", True)],
-            key=lambda r: (r.get("priority", 0), r.get("id", ""))
+            enabled_compiled,
+            key=lambda r: (r["priority"], r["id"]),
         )
 
+        # 1. Collect all referenced built-in facts and f.* features across ALL enabled rules
+        facts_ref: Set[str] = set()
+        features_ref: Set[str] = set()
+        for compiled in sorted_rules:
+            collect_referenced_facts_and_features(compiled["when"], facts_ref, features_ref)
+
+        # 2. Compute only the referenced built-in facts and f.* features
+        all_builtin = compute_builtin_facts(event, self.session)
+        req_builtin_names = facts_ref & VALID_BUILTIN_FACTS
+        req_feature_names = features_ref & VALID_FEATURES
+
+        computed_features = compute_features_for_event(
+            req_feature_names,
+            event,
+            self.session.history,
+        )
+
+        # Response facts: built-in facts + f.* features read by enabled rules (no event.* fields)
+        response_facts: Dict[str, Any] = {}
+        for name in req_builtin_names:
+            response_facts[name] = all_builtin.get(name)
+        for name in req_feature_names:
+            response_facts[name] = computed_features.get(name)
+
+        # 3. Evaluate rules in (priority, id) order
         matched_rules: List[dict] = []
         decisions: List[dict] = []
 
-        for rule in sorted_rules:
-            compiled = compile_rule(rule)
-            condition_met = eval_condition(compiled["when"], facts, features)
-
-            if condition_met:
+        for compiled in sorted_rules:
+            if eval_condition(compiled["when"], all_builtin, computed_features, event=event):
                 matched_rules.append(compiled)
-                decision_info = compiled["then"]
-                decisions.append(decision_info)
-
+                decisions.append(compiled["then"])
                 if compiled.get("stop", False):
                     break
 
-        # 4. Final decision & reasons
+        # 4. Determine decision & reason_codes
         if not decisions:
-            final_decision = "APPROVE"
-            reason_codes = ["NONE"]
+            default = default_outcome or {"decision": "APPROVE", "reason": "NONE"}
+            final_decision = default.get("decision", "APPROVE")
+            default_reason = default.get("reason", "NONE")
+            reason_codes = [default_reason] if default_reason else ["NONE"]
+            should_freeze = False
         else:
             decision_order = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
-            best_decision = max(decisions, key=lambda d: decision_order.get(d.get("decision", "APPROVE"), 0))
-            final_decision = best_decision.get("decision", "APPROVE")
+            final_decision = max(
+                (d.get("decision", "APPROVE") for d in decisions),
+                key=lambda dec: decision_order.get(dec, 0),
+            )
 
-            # Collect reason codes in evaluation order, deduplicating
             reason_codes = []
-            seen = set()
+            seen: Set[str] = set()
             for d in decisions:
                 r = d.get("reason", "NONE")
-                if r not in seen:
+                if r and r != "NONE" and r not in seen:
                     seen.add(r)
                     reason_codes.append(r)
-
-            if not any(c != "NONE" for c in reason_codes):
+            if not reason_codes:
                 reason_codes = ["NONE"]
 
-        # 5. Hold capacity check (will be integrated in pipeline)
-        should_freeze = False
-        if final_decision == "DECLINE":
-            for rule_comp in matched_rules:
-                if rule_comp.get("then", {}).get("freeze", False):
-                    should_freeze = True
-                    break
+            should_freeze = (
+                final_decision == "DECLINE"
+                and any(
+                    r["then"].get("decision") == "DECLINE" and r["then"].get("freeze", False)
+                    for r in matched_rules
+                )
+            )
 
-        actions: List[dict] = []
-        if final_decision == "DECLINE" and should_freeze:
-            actions = [{"type": "FREEZE", "account_id": event.get("account_id", "")}]
-            self.session.frozen_accounts.add(event.get("account_id", ""))
-
-        # 6 & 7 returned together in pipeline
+        actions = (
+            [{"type": "FREEZE", "account_id": event.get("account_id", "")}]
+            if should_freeze
+            else []
+        )
 
         return {
             "decision": final_decision,
@@ -459,12 +435,14 @@ class NightWatchEngine:
             "matched_rules": [r["id"] for r in matched_rules],
             "should_freeze": should_freeze,
             "actions": actions,
-            "facts": facts,
+            "facts": response_facts,
         }
 
-    # ── Main 7-step pipeline ────────────────────────────────────────
-
-    def run_pipeline(self, event: dict, enabled_rules: List[dict]) -> dict:
+    def run_pipeline(
+        self,
+        event: dict,
+        rules_or_ruleset: Union[List[dict], dict],
+    ) -> dict:
         """
         Execute the exact 7-step bank decision pipeline for money events.
         """
@@ -472,7 +450,8 @@ class NightWatchEngine:
         amount = event.get("amount", 0)
         event_type = event.get("type", "")
         rail = event.get("rail", "")
-        cp_account_id = event.get("counterparty", {}).get("account_id", "") if event.get("counterparty") else ""
+        cp = event.get("counterparty") or {}
+        cp_account_id = cp.get("account_id", "")
 
         # Step 1: Money-in events
         if event_type in ("SALARY_CREDIT", "REMITTANCE_IN"):
@@ -489,83 +468,76 @@ class NightWatchEngine:
             return insuff_result
 
         # Step 4: Rule engine
-        engine_result = self.run_rule_engine(event, enabled_rules)
+        engine_result = self.run_rule_engine(event, rules_or_ruleset)
+        decision = engine_result["decision"]
+        reason_codes = engine_result["reason_codes"]
+        matched_rules = engine_result["matched_rules"]
+        facts = engine_result["facts"]
 
         # Step 5: Hold capacity
-        from app.features import to_dhaka_ts
-        dt = to_dhaka_ts(event.get("ts", ""))
-        bucket = (dt.year, dt.month, dt.day, dt.hour)
-
-        if engine_result["decision"] == "HOLD":
+        if decision == "HOLD":
+            dt = to_dhaka_ts(event["ts"])
+            bucket = (dt.year, dt.month, dt.day, dt.hour)
             holds = self.session.holds_per_hour.get(bucket, 0)
             hold_capacity = self.session.config.get("hold_capacity_per_hour", 0) if self.session.config else 0
             if holds >= hold_capacity:
-                engine_result["decision"] = "APPROVE"
-                engine_result["reason_codes"] = ["HOLD_CAPACITY_EXCEEDED"]
+                decision = "APPROVE"
+                reason_codes = ["HOLD_CAPACITY_EXCEEDED"]
             else:
-                self.session.holds_per_hour[bucket] = self.session.holds_per_hour.get(bucket, 0) + 1
+                self.session.holds_per_hour[bucket] = holds + 1
 
         # Step 6: Freeze
-        if engine_result["decision"] == "DECLINE" and engine_result.get("should_freeze", False):
+        if decision == "DECLINE" and engine_result.get("should_freeze", False):
             freeze_actions = [{"type": "FREEZE", "account_id": account_id}]
             self.session.frozen_accounts.add(account_id)
         else:
-            freeze_actions = engine_result.get("actions", [])
+            freeze_actions = []
 
-        # Step 7: Apply money & store
-        decision = engine_result["decision"]
-        balance_after = self.session.balances.get(account_id, 0)
-
+        # Step 7: Apply money effect & store
+        current_bal = self.session.balances.get(account_id, 0)
         if decision == "APPROVE":
-            self.session.balances[account_id] = balance_after - amount
+            self.session.balances[account_id] = current_bal - amount
             if rail == "INTERNAL" and cp_account_id:
-                if cp_account_id not in self.session.balances:
-                    self.session.balances[cp_account_id] = 0
-                self.session.balances[cp_account_id] += amount
+                self.session.balances[cp_account_id] = self.session.balances.get(cp_account_id, 0) + amount
+            balance_after = self.session.balances[account_id]
 
         elif decision == "HOLD":
-            hold_seq = self.session.next_seq - 1
+            self.session.balances[account_id] = current_bal - amount
+            hold_seq = event["seq"]
             self.session.open_holds[hold_seq] = {
                 "account_id": account_id,
                 "amount": amount,
                 "rail": rail,
                 "counterparty_account_id": cp_account_id,
             }
-            balance_after = self.session.balances.get(account_id, 0) - amount
+            balance_after = self.session.balances[account_id]
 
-        elif decision == "DECLINE":
-            balance_after = self.session.balances.get(account_id, 0)
+        else:  # DECLINE
+            balance_after = current_bal
 
-        # Append to history
-        self.session.history.append({
-            "type": event_type,
-            "seq": event["seq"],
-            "account_id": account_id,
-            "amount": amount,
-            "decision": decision,
-        })
+        # Record processed event in history
+        self.session.history.append(event)
+        if hasattr(self.session, "events_by_seq") and "seq" in event:
+            self.session.events_by_seq[event["seq"]] = event
 
-        # Build explanation
-        reason_str = ", ".join(engine_result.get("reason_codes", ["NONE"]))
-        matched_str = ", ".join(engine_result.get("matched_rules", [])) or "none"
-        facts_str = str(engine_result.get("facts", {}))[:200]
-
-        explanation_parts = [f"decision={decision}", f"reason_codes=[{reason_str}]", f"matched_rules=[{matched_str}]"]
-        if engine_result.get("facts"):
-            explanation_parts.append(f"facts={facts_str}")
+        # Build human-readable explanation
+        reason_str = ", ".join(reason_codes)
+        matched_str = ", ".join(matched_rules) or "default"
+        facts_str = ", ".join(f"{k}={v}" for k, v in facts.items())
+        explanation = f"{decision} by {matched_str} ({reason_str})"
+        if facts_str:
+            explanation += f"; facts: {facts_str}"
         if freeze_actions:
-            action_str = ", ".join(a.get("type", "") for a in freeze_actions)
-            explanation_parts.append(f"actions=[{action_str}]")
-
-        explanation = " | ".join(explanation_parts)
+            explanation += f"; froze {account_id}"
+        explanation += "."
 
         return {
             "decision": decision,
-            "reason_codes": engine_result.get("reason_codes", ["NONE"]),
-            "matched_rules": engine_result.get("matched_rules", []),
+            "reason_codes": reason_codes,
+            "matched_rules": matched_rules,
             "actions": freeze_actions,
             "balance_after": balance_after,
-            "facts": engine_result.get("facts", {}),
+            "facts": facts,
             "explanation": explanation,
         }
 
@@ -574,9 +546,14 @@ class NightWatchEngine:
 # ANALYST_VERDICT Mechanics
 # ──────────────────────────────────────────────────────────────────────
 
-def process_analyst_verdict(session, ref_seq: int, verdict: str) -> dict:
+def process_analyst_verdict(
+    session,
+    ref_seq: int,
+    verdict: str,
+    event: Optional[dict] = None,
+) -> dict:
     """
-    Process ANALYST_VERDICT(ref_seq, verdict).
+    Process ANALYST_VERDICT(ref_seq, verdict) per Problem Statement §10.4.
     """
     ref_event = session.events_by_seq.get(ref_seq)
 
@@ -585,28 +562,23 @@ def process_analyst_verdict(session, ref_seq: int, verdict: str) -> dict:
 
         if verdict == "FRAUD":
             acc_id = hold.get("account_id", "")
-            if acc_id not in session.balances:
-                session.balances[acc_id] = 0
-            session.balances[acc_id] += hold.get("amount", 0)
+            session.balances[acc_id] = session.balances.get(acc_id, 0) + hold.get("amount", 0)
 
-        if verdict == "LEGIT" and hold.get("rail") == "INTERNAL":
+        elif verdict == "LEGIT" and hold.get("rail") == "INTERNAL":
             cp_id = hold.get("counterparty_account_id", "")
-            if cp_id not in session.balances:
-                session.balances[cp_id] = 0
-            session.balances[cp_id] += hold.get("amount", 0)
+            if cp_id:
+                session.balances[cp_id] = session.balances.get(cp_id, 0) + hold.get("amount", 0)
 
-    # Independently: if ref_event is TRANSFER and verdict == FRAUD
+    # Independently: if ref_event is a TRANSFER and verdict == FRAUD, mark payee confirmed fraud
     if ref_event and ref_event.get("type") == "TRANSFER" and verdict == "FRAUD":
         cp_acc = ref_event.get("counterparty", {}).get("account_id")
         if cp_acc:
             session.confirmed_fraud_payees.add(cp_acc)
 
-    # Append to history
-    session.history.append({
-        "type": "ANALYST_VERDICT",
-        "seq": ref_seq,
-        "verdict": verdict,
-    })
+    if event is not None:
+        session.history.append(event)
+        if hasattr(session, "events_by_seq") and "seq" in event:
+            session.events_by_seq[event["seq"]] = event
 
     return {
         "decision": "ACK",

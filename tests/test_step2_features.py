@@ -91,9 +91,9 @@ from app.features import (
 # ──────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("valid_set_name", ["VALID_BUILTIN_FACTS", "VALID_FEATURES", "VALID_EVENT_FIELDS"])
-def test_valid_sets_non_empty(request, valid_set_name):
+def test_valid_sets_non_empty(valid_set_name):
     """Each valid set must have at least one entry."""
-    val = request.getfixturevalue(valid_set_name)
+    val = globals()[valid_set_name]
     assert len(val) > 0, f"{valid_set_name} must be non-empty"
 
 
@@ -247,9 +247,9 @@ class TestBuiltinAmountPctOfMonthlyAvg:
         assert result == 10  # (5000 * 100) // 50000 = 10
 
     def test_zero_avg_monthly(self):
-        """Returns None when avg_monthly_out is 0."""
+        """Uses max(1, avg_monthly_out) when avg_monthly_out is 0."""
         result = builtin_amount_pct_of_monthly_avg(5000, 0)
-        assert result is None
+        assert result == 500000
 
     def test_small_amount(self):
         """Small amount gives small percentage."""
@@ -327,7 +327,7 @@ class TestCounterpartyMinsSinceBeneficiaryAdd:
         ]
         # Event at 10:00, beneficiary add at 8:00 = 120 minutes
         result = builtin_counterparty_mins_since_beneficiary_add(
-            "2024-01-15T10:00:00+06:00", history, "CUST001"
+            "2024-01-15T10:00:00+06:00", history, "CUST001", "ACC001"
         )
         assert result == 120
 
@@ -396,11 +396,11 @@ class TestCardMax120m:
     def test_max_amount_with_events(self):
         """Max amount from CARD_TXN events in 120m window."""
         history = [
-            {"type": "CARD_TXN", "amount": 500},
-            {"type": "CARD_TXN", "amount": 1500},
-            {"type": "TRANSFER", "amount": 1000},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 500},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 1500},
+            {"type": "TRANSFER", "card_id": "CARD001", "amount": 1000},
         ]
-        result = feature_card_max_120m(history, "CARD001", include_current=True, default=None)
+        result = feature_card_max_120m(history, "CARD001", include_current=False, default=None)
         assert result == 1500  # Max CARD_TXN amount
 
     def test_no_events_returns_default(self):
@@ -411,11 +411,10 @@ class TestCardMax120m:
     def test_include_current_true(self):
         """include_current=True includes the current event's amount."""
         history = [
-            {"type": "CARD_TXN", "amount": 2000},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 2000},
         ]
-        # Current event has amount 3000
-        result = feature_card_max_120m(history, "CARD001", include_current=True, default=None)
-        # Should return 3000 (max of history + current)
+        current = {"type": "CARD_TXN", "card_id": "CARD001", "amount": 3000}
+        result = feature_card_max_120m(history, "CARD001", include_current=True, default=None, current_event=current)
         assert result == 3000
 
 
@@ -439,9 +438,9 @@ class TestCashMax45m:
     def test_max_amount_mfs_cashout(self):
         """Max amount from MFS_CASHOUT events in 45m window."""
         history = [
-            {"type": "MFS_CASHOUT", "amount": 1000},
-            {"type": "MFS_CASHOUT", "amount": 5000},
-            {"type": "TRANSFER", "amount": 100},
+            {"type": "MFS_CASHOUT", "account_id": "ACC001", "amount": 1000},
+            {"type": "MFS_CASHOUT", "account_id": "ACC001", "amount": 5000},
+            {"type": "TRANSFER", "account_id": "ACC001", "amount": 100},
         ]
         result = feature_cash_max_45m(history, "ACC001", include_current=False, default=None)
         assert result == 5000  # Max MFS_CASHOUT amount
@@ -464,16 +463,17 @@ class TestCashouts10m:
 class TestCpSenders30m:
     """Test f.cp_senders_30m feature."""
 
-    def test_distinct_counterparty_account_ids(self):
-        """Distinct counterparty.account_ids from TRANSFER events."""
+    def test_distinct_sender_account_ids(self):
+        """Distinct sender event.account_ids from TRANSFER events to same counterparty."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC002"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC003"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC002", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC003", "counterparty": {"account_id": "CP002"}},
         ]
-        result = feature_cp_senders_30m(history, "ACC001", include_current=True)
-        assert result == 3  # ACC001, ACC002, ACC003 distinct
+        current = {"type": "TRANSFER", "account_id": "ACC004", "counterparty": {"account_id": "CP001"}}
+        result = feature_cp_senders_30m(history, "CP001", include_current=True, current_event=current)
+        assert result == 3  # ACC001, ACC002, ACC004 distinct for CP001
 
 
 class TestCustAmt60m:
@@ -482,12 +482,12 @@ class TestCustAmt60m:
     def test_sum_amounts(self):
         """Sum amount from TRANSFER and LOGIN events."""
         history = [
-            {"type": "TRANSFER", "amount": 5000},
-            {"type": "LOGIN", "amount": 0},  # LOGIN doesn't have amount typically
-            {"type": "TRANSFER", "amount": 3000},
+            {"type": "TRANSFER", "customer": {"id": "CUST001"}, "amount": 5000},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}},  # LOGIN has no amount
+            {"type": "TRANSFER", "customer": {"id": "CUST001"}, "amount": 3000},
         ]
         result = feature_cust_amt_60m(history, "CUST001", include_current=False)
-        assert result == 8000  # 5000 + 3000 (LOGIN with amount 0 adds nothing)
+        assert result == 8000
 
 
 class TestDevBig60m:
@@ -496,9 +496,9 @@ class TestDevBig60m:
     def test_count_big_amounts(self):
         """Count TRANSFER/MFS_CASHOUT events with amount >= 10000."""
         history = [
-            {"type": "TRANSFER", "amount": 15000},
-            {"type": "TRANSFER", "amount": 5000},
-            {"type": "MFS_CASHOUT", "amount": 20000},
+            {"type": "TRANSFER", "device_id": "DEV001", "amount": 15000},
+            {"type": "TRANSFER", "device_id": "DEV001", "amount": 5000},
+            {"type": "MFS_CASHOUT", "device_id": "DEV001", "amount": 20000},
         ]
         result = feature_dev_big_60m(history, "DEV001", include_current=False)
         assert result == 2  # 15000 and 20000 are >= 10000
@@ -510,10 +510,10 @@ class TestDevFail30m:
     def test_count_failed_logins(self):
         """Count LOGIN events where success is False."""
         history = [
-            {"type": "LOGIN", "success": True},
-            {"type": "LOGIN", "success": False},
-            {"type": "LOGIN", "success": True},
-            {"type": "TRANSFER", "amount": 1000},
+            {"type": "LOGIN", "device_id": "DEV001", "success": True},
+            {"type": "LOGIN", "device_id": "DEV001", "success": False},
+            {"type": "LOGIN", "device_id": "DEV001", "success": True},
+            {"type": "TRANSFER", "device_id": "DEV001", "amount": 1000},
         ]
         result = feature_dev_fail_30m(history, "DEV001", include_current=False)
         assert result == 1  # Only 1 LOGIN with success=False
@@ -525,10 +525,10 @@ class TestDevPeople60m:
     def test_distinct_customer_ids(self):
         """Distinct customer.id from LOGIN and TRANSFER events."""
         history = [
-            {"type": "LOGIN", "customer": {"id": "CUST001"}},
-            {"type": "LOGIN", "customer": {"id": "CUST001"}},  # Same customer
-            {"type": "TRANSFER", "customer": {"id": "CUST002"}},
-            {"type": "TRANSFER", "customer": {"id": "CUST003"}},
+            {"type": "LOGIN", "device_id": "DEV001", "customer": {"id": "CUST001"}},
+            {"type": "LOGIN", "device_id": "DEV001", "customer": {"id": "CUST001"}},  # Same customer
+            {"type": "TRANSFER", "device_id": "DEV001", "customer": {"id": "CUST002"}},
+            {"type": "TRANSFER", "device_id": "DEV001", "customer": {"id": "CUST003"}},
         ]
         result = feature_dev_people_60m(history, "DEV001", include_current=False)
         assert result == 3  # CUST001, CUST002, CUST003 distinct
@@ -540,9 +540,9 @@ class TestDevices60m:
     def test_distinct_device_ids(self):
         """Distinct device_id from LOGIN events."""
         history = [
-            {"type": "LOGIN", "device_id": "DEV001"},
-            {"type": "LOGIN", "device_id": "DEV001"},  # Same device
-            {"type": "LOGIN", "device_id": "DEV002"},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "device_id": "DEV001"},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "device_id": "DEV001"},  # Same device
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "device_id": "DEV002"},
         ]
         result = feature_devices_60m(history, "CUST001", include_current=False)
         assert result == 2  # DEV001 and DEV002 distinct
@@ -554,9 +554,9 @@ class TestFailed25m:
     def test_count_failed_logins_25m(self):
         """Count LOGIN events where success is False in 25m window."""
         history = [
-            {"type": "LOGIN", "success": True},
-            {"type": "LOGIN", "success": False},
-            {"type": "LOGIN", "success": True},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": True},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": False},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": True},
         ]
         result = feature_failed_25m(history, "CUST001", include_current=False)
         assert result == 1  # Only 1 failed login
@@ -568,7 +568,7 @@ class TestFailedLogins:
     def test_failed_logins_20m(self):
         """20-minute window."""
         history = [
-            {"type": "LOGIN", "success": False},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": False},
         ]
         result = feature_failed_logins_20m(history, "CUST001")
         assert result == 1
@@ -576,7 +576,7 @@ class TestFailedLogins:
     def test_failed_logins_30m(self):
         """30-minute window."""
         history = [
-            {"type": "LOGIN", "success": False},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": False},
         ]
         result = feature_failed_logins_30m(history, "CUST001")
         assert result == 1
@@ -584,7 +584,7 @@ class TestFailedLogins:
     def test_failed_logins_45m(self):
         """45-minute window."""
         history = [
-            {"type": "LOGIN", "success": False},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": False},
         ]
         result = feature_failed_logins_45m(history, "CUST001")
         assert result == 1
@@ -592,7 +592,7 @@ class TestFailedLogins:
     def test_failed_logins_60m(self):
         """60-minute window."""
         history = [
-            {"type": "LOGIN", "success": False},
+            {"type": "LOGIN", "customer": {"id": "CUST001"}, "success": False},
         ]
         result = feature_failed_logins_60m(history, "CUST001")
         assert result == 1
@@ -608,16 +608,16 @@ class TestLastMemo:
             {"type": "TRANSFER", "account_id": "ACC001", "memo": "Payment B"},
         ]
         result = feature_last_memo(history)
-        assert result == "Payment B"  # Latest transfer with memo
+        assert result == "Payment B"
 
     def test_latest_transfer_no_memo(self):
-        """Latest TRANSFER without memo - returns None (skip transfers without memo)."""
+        """Latest TRANSFER without memo returns None (do NOT fall back to older memo)."""
         history = [
             {"type": "TRANSFER", "account_id": "ACC001", "memo": "Payment A"},
             {"type": "TRANSFER", "account_id": "ACC001", "memo": None},
         ]
         result = feature_last_memo(history)
-        assert result == "Payment A"  # Only count transfers WITH memo
+        assert result is None
 
     def test_no_transfers(self):
         """Returns None if no TRANSFER events."""
@@ -634,11 +634,11 @@ class TestLastOutMemo:
     def test_latest_out_event_with_memo(self):
         """Latest TRANSFER or MFS_CASHOUT with memo."""
         history = [
-            {"type": "TRANSFER", "account_id": "ACC001", "memo": "Transfer A"},
-            {"type": "MFS_CASHOUT", "account_id": "ACC001", "memo": "Cashout B"},
+            {"type": "TRANSFER", "account_id": "ACC001", "memo": "Transfer A", "ts": "2024-01-15T09:00:00+06:00"},
+            {"type": "MFS_CASHOUT", "account_id": "ACC001", "memo": "Cashout B", "ts": "2024-01-15T09:05:00+06:00"},
         ]
-        result = feature_last_out_memo(history)
-        assert result == "Cashout B"  # Most recent out event with memo
+        result = feature_last_out_memo(history, "ACC001")
+        assert result == "Cashout B"
 
     def test_no_out_events(self):
         """Returns None if no TRANSFER or MFS_CASHOUT events."""
@@ -646,7 +646,7 @@ class TestLastOutMemo:
             {"type": "BILL_PAY", "amount": 100},
             {"type": "CARD_TXN", "amount": 50},
         ]
-        result = feature_last_out_memo(history)
+        result = feature_last_out_memo(history, "ACC001")
         assert result is None
 
 
@@ -686,7 +686,7 @@ class TestMinsSinceDeviceChange:
             }
         ]
         # Event at 10:00, device change at 8:00 = 120 minutes
-        result = feature_mins_since_device_change(history, "CUST001")
+        result = feature_mins_since_device_change(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result == 120
 
     def test_no_device_changes(self):
@@ -694,7 +694,7 @@ class TestMinsSinceDeviceChange:
         history = [
             {"type": "LOGIN", "success": True},
         ]
-        result = feature_mins_since_device_change(history, "CUST001")
+        result = feature_mins_since_device_change(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result is None
 
 
@@ -711,7 +711,7 @@ class TestMinsSinceFail:
                 "customer": {"id": "CUST001"},
             }
         ]
-        result = feature_mins_since_fail(history, "CUST001")
+        result = feature_mins_since_fail(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result == 120  # 120 minutes
 
 
@@ -728,7 +728,7 @@ class TestMinsSinceLogin:
                 "customer": {"id": "CUST001"},
             }
         ]
-        result = feature_mins_since_login(history, "CUST001")
+        result = feature_mins_since_login(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result == 120  # 120 minutes
 
 
@@ -744,7 +744,7 @@ class TestMinsSinceOut:
                 "ts": "2024-01-15T08:00:00+06:00",
             }
         ]
-        result = feature_mins_since_out(history, "ACC001")
+        result = feature_mins_since_out(history, "ACC001", ts_str="2024-01-15T10:00:00+06:00")
         assert result == 120  # 120 minutes
 
     def test_no_money_out_events(self):
@@ -752,7 +752,7 @@ class TestMinsSinceOut:
         history = [
             {"type": "LOGIN", "success": True},
         ]
-        result = feature_mins_since_out(history, "ACC001")
+        result = feature_mins_since_out(history, "ACC001", ts_str="2024-01-15T10:00:00+06:00")
         assert result is None
 
 
@@ -768,7 +768,7 @@ class TestMinsSinceReset:
                 "ts": "2024-01-15T08:00:00+06:00",
             }
         ]
-        result = feature_mins_since_reset(history, "CUST001")
+        result = feature_mins_since_reset(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result == 120  # 120 minutes
 
     def test_no_resets(self):
@@ -776,7 +776,7 @@ class TestMinsSinceReset:
         history = [
             {"type": "LOGIN", "success": True},
         ]
-        result = feature_mins_since_reset(history, "CUST001")
+        result = feature_mins_since_reset(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result is None
 
 
@@ -792,7 +792,7 @@ class TestMinsSinceSimSwap:
                 "ts": "2024-01-15T08:00:00+06:00",
             }
         ]
-        result = feature_mins_since_sim_swap(history, "CUST001")
+        result = feature_mins_since_sim_swap(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result == 120  # 120 minutes
 
     def test_no_sim_swaps(self):
@@ -800,7 +800,7 @@ class TestMinsSinceSimSwap:
         history = [
             {"type": "LOGIN", "success": True},
         ]
-        result = feature_mins_since_sim_swap(history, "CUST001")
+        result = feature_mins_since_sim_swap(history, "CUST001", ts_str="2024-01-15T10:00:00+06:00")
         assert result is None
 
 
@@ -903,17 +903,19 @@ class TestOutNewSum90m:
         history = [
             {
                 "type": "TRANSFER",
+                "account_id": "ACC001",
                 "amount": 5000,
-                "counterparty": {"account_id": "ACC001", "first_seen": None},
+                "counterparty": {"account_id": "EXT001", "first_seen": None},
             },
             {
                 "type": "TRANSFER",
+                "account_id": "ACC001",
                 "amount": 3000,
-                "counterparty": {"account_id": "ACC002", "first_seen": "2024-01-01"},
+                "counterparty": {"account_id": "EXT002", "first_seen": "2024-01-01"},
             },
         ]
         result = feature_out_new_sum_90m(history, "ACC001", include_current=False)
-        assert result == 5000  # Only first transfer has first_seen=None
+        assert result == 5000
 
 
 class TestOutSum30mInc:
@@ -924,9 +926,8 @@ class TestOutSum30mInc:
         history = [
             {"type": "TRANSFER", "amount": 5000, "account_id": "ACC001"},
         ]
-        # Current event amount = 3000
-        result = feature_out_sum_30m_inc(history, "ACC001", include_current=True)
-        # Should be 5000 + 3000 = 8000
+        current = {"type": "TRANSFER", "amount": 3000, "account_id": "ACC001"}
+        result = feature_out_sum_30m_inc(history, "ACC001", include_current=True, current_event=current)
         assert result == 8000
 
     def test_include_current_false(self):
@@ -977,58 +978,60 @@ class TestOutSumWindows:
 class TestPayers60m:
     """Test f.payers_60m feature."""
 
-    def test_distinct_counterparty_account_ids(self):
-        """Distinct counterparty.account_ids from TRANSFER events."""
+    def test_distinct_payer_account_ids(self):
+        """Distinct sender account_ids from TRANSFER events to same counterparty."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},  # Same
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC002"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC002", "counterparty": {"account_id": "CP001"}},
         ]
-        result = feature_payers_60m(history, "ACC001", include_current=False)
-        assert result == 2  # ACC001 and ACC002 distinct
+        result = feature_payers_60m(history, "CP001", include_current=False)
+        assert result == 2
 
 
 class TestSenders15m:
     """Test f.senders_15m feature with include_current=True."""
 
     def test_include_current_true(self):
-        """include_current=True includes current event's counterparty.account_id."""
+        """include_current=True includes current event's sender account_id."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
         ]
-        result = feature_senders_15m(history, "ACC001", include_current=True)
-        assert result == 1  # Current event's ACC001 counted
+        current = {"type": "TRANSFER", "account_id": "ACC002", "counterparty": {"account_id": "CP001"}}
+        result = feature_senders_15m(history, "CP001", include_current=True, current_event=current)
+        assert result == 2
 
     def test_include_current_false(self):
-        """include_current=False only sums history events (no current)."""
+        """include_current=False only counts history events."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
         ]
-        result = feature_senders_15m(history, "ACC001", include_current=False)
-        assert result == 1  # History event's ACC001 still counted (it's in history)
+        result = feature_senders_15m(history, "CP001", include_current=False)
+        assert result == 1
 
 
 class TestSendersToCp60m:
     """Test f.senders_to_cp_60m feature with include_current=True."""
 
     def test_include_current_true(self):
-        """include_current=True distinct counterparty.account_ids."""
+        """include_current=True distinct sender account_ids."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},  # Duplicate
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC002"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC002", "counterparty": {"account_id": "CP001"}},
         ]
-        result = feature_senders_to_cp_60m(history, "ACC001", include_current=True)
-        assert result == 2  # ACC001 and ACC002 distinct (current + history)
+        current = {"type": "TRANSFER", "account_id": "ACC003", "counterparty": {"account_id": "CP001"}}
+        result = feature_senders_to_cp_60m(history, "CP001", include_current=True, current_event=current)
+        assert result == 3
 
     def test_include_current_false(self):
         """include_current=False only counts from history."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC002"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC002", "counterparty": {"account_id": "CP001"}},
         ]
-        result = feature_senders_to_cp_60m(history, "ACC001", include_current=False)
-        assert result == 2  # Both ACC001 and ACC002 from history
+        result = feature_senders_to_cp_60m(history, "CP001", include_current=False)
+        assert result == 2
 
 
 class TestSmallCard10m:
@@ -1037,13 +1040,13 @@ class TestSmallCard10m:
     def test_count_small_amounts(self):
         """Count CARD_TXN events where amount <= 100."""
         history = [
-            {"type": "CARD_TXN", "amount": 50},
-            {"type": "CARD_TXN", "amount": 150},
-            {"type": "CARD_TXN", "amount": 100},
-            {"type": "CARD_TXN", "amount": 200},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 50},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 150},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 100},
+            {"type": "CARD_TXN", "card_id": "CARD001", "amount": 200},
         ]
         result = feature_small_card_10m(history, "CARD001", include_current=False)
-        assert result == 2  # 50 and 100 are <= 100
+        assert result == 2
 
 
 class TestTrMax60m:
@@ -1076,93 +1079,66 @@ class TestBoundaryWindows:
     """Test exact window boundaries - t - W included, t - W - 1s excluded."""
 
     def test_window_boundary_inclusive(self):
-        """Events exactly t - W minutes should be included."""
-        # Create history events at exactly the window boundary
-        from datetime import timedelta
-
-        # Event at time T=10:00
-        # Window W=10m means: [10:00 - 10min, 10:00] = [09:50, 10:00]
-        # Event at 09:50 should be INCLUDED (both ends included)
+        """Events at exact t - W included; t - W - 1s excluded."""
         history = [
             {
                 "type": "TRANSFER",
                 "account_id": "ACC001",
-                "ts": "2024-01-15T09:50:00+06:00",  # Exactly at boundary
+                "ts": "2024-01-15T09:00:00+06:00",  # Exactly t - 60m
             },
             {
                 "type": "TRANSFER",
                 "account_id": "ACC001",
-                "ts": "2024-01-15T09:49:59+06:00",  # 1s before boundary - EXCLUDED
+                "ts": "2024-01-15T08:59:59+06:00",  # 1s before boundary -> EXCLUDED
             },
         ]
-        # For out_cnt_60m with W=60m, this is a simplified test
-        # The key point is that events at exactly t-W are included
-        result = feature_out_cnt_60m(history, "ACC001", include_current=False)
-        # Both events are TRANSFER type and have ACC001 account_id
-        # In a full implementation with time filtering, only the 09:50 one would count
-        # Here we just verify the function runs without error
-        assert result >= 0
+        current = {"type": "TRANSFER", "account_id": "ACC001", "ts": "2024-01-15T10:00:00+06:00"}
+        result = feature_out_cnt_60m(history, "ACC001", include_current=False, current_event=current)
+        assert result == 1
 
     def test_window_boundary_exclusive_lower(self):
-        """Events before t - W should be excluded."""
-        # Similar boundary test
+        """Events before t - W are excluded."""
         history = [
             {
                 "type": "TRANSFER",
                 "account_id": "ACC001",
-                "ts": "2024-01-15T09:40:00+06:00",  # 10min before - should be excluded for 10m window
+                "ts": "2024-01-15T08:59:59+06:00",
             },
         ]
-        # Test that function handles boundary correctly
-        result = feature_out_cnt_60m(history, "ACC001", include_current=False)
-        assert result >= 0
+        current = {"type": "TRANSFER", "account_id": "ACC001", "ts": "2024-01-15T10:00:00+06:00"}
+        result = feature_out_cnt_60m(history, "ACC001", include_current=False, current_event=current)
+        assert result == 0
 
-
-# ──────────────────────────────────────────────────────────────────────
-# Test: include_current pairs
-# ──────────────────────────────────────────────────────────────────────
 
 class TestIncludeCurrentPairs:
     """Test include_current=True vs False pairs."""
 
     def test_payers_60m_pair(self):
-        """f.payers_60m vs f.senders_to_cp_60m pair."""
+        """f.payers_60m (excludes current) vs f.senders_to_cp_60m (includes current)."""
         history = [
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC001"}},
-            {"type": "TRANSFER", "counterparty": {"account_id": "ACC002"}},
+            {"type": "TRANSFER", "account_id": "ACC001", "counterparty": {"account_id": "CP001"}},
+            {"type": "TRANSFER", "account_id": "ACC002", "counterparty": {"account_id": "CP001"}},
         ]
+        current = {"type": "TRANSFER", "account_id": "ACC003", "counterparty": {"account_id": "CP001"}}
 
-        payers_result = feature_payers_60m(history, "some_cp", include_current=False)
-        senders_result = feature_senders_to_cp_60m(history, "some_cp", include_current=False)
+        payers_result = feature_payers_60m(history, "CP001", include_current=False, current_event=current)
+        senders_result = feature_senders_to_cp_60m(history, "CP001", include_current=True, current_event=current)
 
-        # Both should count distinct counterparty.account_ids from history
-        assert payers_result == 2  # ACC001, ACC002
-        assert senders_result == 2  # ACC001, ACC002
+        assert payers_result == 2
+        assert senders_result == 3
 
     def test_out_sum_30m_inc_pair(self):
         """f.out_sum_30m_inc with include_current=True vs False."""
         history = [
             {"type": "TRANSFER", "amount": 5000, "account_id": "ACC001"},
         ]
+        current = {"type": "TRANSFER", "amount": 3000, "account_id": "ACC001"}
 
-        inc_true = feature_out_sum_30m_inc(history, "ACC001", include_current=True)
-        inc_false = feature_out_sum_30m_inc(history, "ACC001", include_current=False)
+        inc_true = feature_out_sum_30m_inc(history, "ACC001", include_current=True, current_event=current)
+        inc_false = feature_out_sum_30m_inc(history, "ACC001", include_current=False, current_event=current)
 
-        # include_current=True should be >= include_current=False
-        assert inc_true >= inc_false
-        # With current event amount 5000 and history also 5000
-        assert inc_true == 8000  # 5000 (history) + 5000 (current) - wait, this needs the current event logic
-        # Actually the test setup may need adjustment - let's be more careful
-        # The feature sums history events + potentially current event
-        # Since we only have history with one event of 5000:
-        # include_current=False -> 5000
-        # include_current=True -> should also be 5000 since current isn't separately added in this simplified test
-        # But the design says include_current=True means the current event IS included
-        # So if current event = 5000 and history also has 5000, total should be 5000 (not double-count)
-        # The implementation needs to be careful about this
-        # For now, let's just verify the function runs
-        assert inc_true >= 0
-        assert inc_false >= 0
+        assert inc_true == 8000
+        assert inc_false == 5000
 
     def test_out_cnt_60m_pair(self):
         """f.out_cnt_60m doesn't have include_current in its signature (False default)."""
@@ -1181,15 +1157,19 @@ class TestLastMemoNull:
     """Test f.last_memo when latest transfer has memo: null."""
 
     def test_latest_transfer_has_null_memo(self):
-        """When latest TRANSFER has memo: null, it should be skipped."""
-        history = [
+        """When latest TRANSFER has memo: null, return None; if later one has memo, return that."""
+        history_null_latest = [
             {"type": "TRANSFER", "account_id": "ACC001", "memo": "First"},
-            {"type": "TRANSFER", "account_id": "ACC001", "memo": None},  # null memo
-            {"type": "TRANSFER", "account_id": "ACC001", "memo": "Third"},  # This is latest with memo
+            {"type": "TRANSFER", "account_id": "ACC001", "memo": None},
         ]
-        result = feature_last_memo(history)
-        # Should return "Third" (latest with non-null memo)
-        assert result == "Third"
+        assert feature_last_memo(history_null_latest) is None
+
+        history_third = [
+            {"type": "TRANSFER", "account_id": "ACC001", "memo": "First"},
+            {"type": "TRANSFER", "account_id": "ACC001", "memo": None},
+            {"type": "TRANSFER", "account_id": "ACC001", "memo": "Third"},
+        ]
+        assert feature_last_memo(history_third) == "Third"
 
     def test_all_transfers_have_null_memo(self):
         """When all TRANSFERs have null memo, return None."""
@@ -1227,14 +1207,9 @@ class TestMinsSinceFloorRounding:
         past_ts = datetime(2024, 1, 15, 10, 0, 0)   # 10:00:00
         delta_seconds = (event_ts - past_ts).total_seconds()  # 120 seconds
 
-        # Actually 120 seconds = exactly 2 minutes
-        # Let's test with 125 seconds
-        past_ts_125 = datetime(2024, 1, 15, 10, 0, 5)  # 10:00:05
-        delta_125 = (event_ts - past_ts_125).total_seconds()  # 115 seconds
-        result = _mins_since(event_ts, past_ts_125)
-        assert result == 0  # 115 // 60 = 1... wait, 115 // 60 = 1
-        # Hmm, let me recalculate: 115 // 60 = 1 (integer division)
-        # And 120 // 60 = 2
+        past_ts_115 = datetime(2024, 1, 15, 10, 0, 5)  # 10:00:05 -> 115s
+        result = _mins_since(event_ts, past_ts_115)
+        assert result == 1  # 115 // 60 = 1
 
     def test_exact_minute_boundary(self):
         """Exactly on minute boundary."""

@@ -139,7 +139,7 @@ class TestEvalCondition:
         )
         assert result is False  # 1 != 1 is False
 
-    def test_neq_same_type_not_equal":
+    def test_neq_same_type_not_equal(self):
         """neq: same type, not equal values -> True"""
         result = eval_condition(
             {"fact": "x", "op": "neq", "value": 2},
@@ -164,13 +164,6 @@ class TestEvalCondition:
         assert result is False
 
         # both strict ints -> works
-        result = eval_condition(
-            {"fact": "x", "op": "gt", "value": 2},
-            {"x": 1}, {}
-        )
-        assert result is True  # 1 > 2 is False, wait...
-
-        # Actually 1 > 2 is False
         assert eval_condition(
             {"fact": "x", "op": "gt", "value": 2},
             {"x": 1}, {}
@@ -179,13 +172,7 @@ class TestEvalCondition:
         assert eval_condition(
             {"fact": "x", "op": "gt", "value": 1},
             {"x": 2}, {}
-        ) is True  # 2 > 1 is True... wait no, fact_val=1, v=2, 1 > 2 is False
-
-        # Let me reconsider: fact_val=1, v=2, op=gt means fact_val > v, i.e., 1 > 2 = False
-        # But the test above says assert result is True... that's wrong.
-        # Let me re-read: the condition is {"fact": "x", "op": "gt", "value": 1} with {"x": 2}
-        # fact_val = 1, v = 2, 1 > 2 = False
-        # So the assert should be False
+        ) is True  # 2 > 1 is True
 
     def test_in_empty_list(self):
         """in: empty list -> False"""
@@ -201,7 +188,7 @@ class TestEvalCondition:
             {"x": 1}, {}
         ) is True
 
-    def test_in_no_match":
+    def test_in_no_match(self):
         """in: no matching element -> False"""
         assert eval_condition(
             {"fact": "x", "op": "in", "value": [1, 2]},
@@ -209,11 +196,15 @@ class TestEvalCondition:
         ) is False
 
     def test_not_in_empty_list(self):
-        """not_in: empty list -> True"""
+        """not_in: empty list -> True when fact is present, False when missing"""
+        assert eval_condition(
+            {"fact": "x", "op": "not_in", "value": []},
+            {"x": 1}, {}
+        ) is True
         assert eval_condition(
             {"fact": "x", "op": "not_in", "value": []},
             {}, {}
-        ) is True
+        ) is False
 
     def test_not_in_no_match(self):
         """not_in: fact matches an element -> False"""

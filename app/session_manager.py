@@ -1,31 +1,51 @@
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from app.schemas import canonical_json, check_money_event_accounts, validate_payload
+from app.compiler import CompilationError, compile_ruleset
 from app.engine import NightWatchEngine, process_analyst_verdict
+from app.schemas import (
+    MONEY_EVENT_TYPES,
+    canonical_json,
+    check_money_event_accounts,
+    validate_payload,
+)
+
+
+def _ack_body() -> dict:
+    return {
+        "decision": "ACK",
+        "reason_codes": ["NONE"],
+        "matched_rules": [],
+        "actions": [],
+    }
 
 
 @dataclass
 class SessionState:
-    """Per-session state for the sequencer."""
+    """Per-session isolated state for one simulated night."""
     next_seq: int = 1
-    responses: Dict[int, Tuple[int, dict, str]] = field(default_factory=dict)  # seq -> (status, body, canonical_payload)
-    pending: Dict[int, Tuple[str, asyncio.Future]] = field(default_factory=dict)  # seq -> (canonical_payload, future)
-    gap_deadlines: Dict[int, float] = field(default_factory=dict)  # seq -> deadline timestamp
+    responses: Dict[int, Tuple[int, dict, str]] = field(default_factory=dict)
+    pending: Dict[int, Tuple[str, asyncio.Future]] = field(default_factory=dict)
+    gap_deadlines: Dict[int, float] = field(default_factory=dict)
     config: Optional[dict] = None
-    valid_account_ids: set = field(default_factory=set)
+    valid_account_ids: Set[str] = field(default_factory=set)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
 
-    # Money session state
-    balances: Dict[str, int] = field(default_factory=dict)  # account_id -> balance
-    frozen_accounts: set = field(default_factory=set)  # set of frozen account_id
-    holds_per_hour: Dict[Tuple[int, int, int, int], int] = field(default_factory=dict)  # bucket -> count
-    open_holds: Dict[int, dict] = field(default_factory=dict)  # seq -> hold info
-    events_by_seq: Dict[int, dict] = field(default_factory=dict)  # seq -> event payload
-    confirmed_fraud_payees: set = field(default_factory=set)  # counterparty account_ids confirmed as fraud
-    history: list = field(default_factory=list)  # list of processed event dicts
+    # Ruleset & money state
+    ruleset: dict = field(default_factory=lambda: {
+        "version": "",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [],
+    })
+    balances: Dict[str, int] = field(default_factory=dict)
+    frozen_accounts: Set[str] = field(default_factory=set)
+    holds_per_hour: Dict[Tuple[int, int, int, int], int] = field(default_factory=dict)
+    open_holds: Dict[int, dict] = field(default_factory=dict)
+    events_by_seq: Dict[int, dict] = field(default_factory=dict)
+    confirmed_fraud_payees: Set[str] = field(default_factory=set)
+    history: List[dict] = field(default_factory=list)
 
 
 class SessionManager:
@@ -35,7 +55,12 @@ class SessionManager:
 
     def __init__(self):
         self._sessions: Dict[str, SessionState] = {}
-        self._lock = asyncio.Lock()  # protects session dict
+        self._lock = asyncio.Lock()
+
+    async def get_session(self, session_id: str) -> Optional[SessionState]:
+        """Get existing session or None."""
+        async with self._lock:
+            return self._sessions.get(session_id)
 
     async def get_or_create_session(self, session_id: str) -> SessionState:
         """Get existing session or create new one."""
@@ -46,15 +71,9 @@ class SessionManager:
 
     async def process_event(self, session_id: str, payload: dict) -> Tuple[int, dict]:
         """
-        Process an event for a session with full sequencing logic.
-        Returns (status_code, response_body).
+        Process an event for a session with full validation, deduplication,
+        out-of-order sequencing, and gap-timeout handling.
         """
-        session = await self.get_or_create_session(session_id)
-
-        # Store event for ANALYST_VERDICT reference
-        session.events_by_seq[payload["seq"]] = payload
-
-        # Validate payload first (before acquiring condition)
         validation_err = validate_payload(payload)
         if validation_err:
             return self._error_response(validation_err)
@@ -63,210 +82,207 @@ class SessionManager:
         type_val = payload["type"]
         canonical = canonical_json(payload)
 
+        if type_val == "SESSION_START":
+            session = await self.get_or_create_session(session_id)
+        else:
+            session = await self.get_session(session_id)
+            if session is None:
+                if seq == 1:
+                    return 400, {"error": "UNKNOWN_SESSION"}
+                # Briefly allow concurrent SESSION_START (seq=1) arriving in the same batch
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                    session = await self.get_session(session_id)
+                    if session is not None:
+                        break
+                if session is None:
+                    return 400, {"error": "UNKNOWN_SESSION"}
+
+        wait_fut: Optional[asyncio.Future] = None
+
         async with session.cond:
-            # Check if already processed
+            # 1. Duplicate / payload mismatch check for already processed seq
             if seq in session.responses:
                 stored_status, stored_body, stored_canonical = session.responses[seq]
                 if stored_canonical == canonical:
                     return stored_status, stored_body
-                else:
-                    return 409, {"error": "PAYLOAD_MISMATCH"}
+                return 409, {"error": "PAYLOAD_MISMATCH"}
 
-            # Check if already pending
+            # 2. Duplicate / payload mismatch check for currently pending seq
             if seq in session.pending:
-                pending_canonical, fut = session.pending[seq]
+                pending_canonical, existing_fut = session.pending[seq]
                 if pending_canonical != canonical:
                     return 409, {"error": "PAYLOAD_MISMATCH"}
-                # Wait for the existing future to complete
-                try:
-                    result = await fut
-                    return result
-                except Exception:
-                    # If future failed, clean up and re-process
-                    session.pending.pop(seq, None)
-                    # Fall through to re-process
+                wait_fut = existing_fut
 
-            # Check for stale sequence
+        # Wait outside session.cond to avoid deadlocking the condition lock!
+        if wait_fut is not None:
+            return await asyncio.shield(wait_fut)
+
+        async with session.cond:
+            # Re-check after re-acquiring cond
+            if seq in session.responses:
+                stored_status, stored_body, stored_canonical = session.responses[seq]
+                if stored_canonical == canonical:
+                    return stored_status, stored_body
+                return 409, {"error": "PAYLOAD_MISMATCH"}
+
+            # 3. Stale sequence check
             if seq < session.next_seq:
                 return 409, {"error": "STALE_SEQ"}
 
-            # Check account validity for money events
+            # 4. Session must have been initialized by SESSION_START
+            if session.config is None and type_val != "SESSION_START":
+                return 400, {"error": "UNKNOWN_SESSION"}
+
+            # 5. Account check for money events
             if session.config is not None:
                 account_err = check_money_event_accounts(payload, session.valid_account_ids)
                 if account_err:
                     return self._error_response(account_err)
 
-            # Handle out-of-order: seq > next_seq
+            # 6. Out-of-order sequencing (wait until session.next_seq == seq or gap timeout)
+            my_fut: Optional[asyncio.Future] = None
             if seq > session.next_seq:
-                # Register as pending
-                fut = asyncio.get_event_loop().create_future()
-                session.pending[seq] = (canonical, fut)
+                my_fut = asyncio.get_running_loop().create_future()
+                session.pending[seq] = (canonical, my_fut)
+                try:
+                    while session.next_seq < seq:
+                        current_seq = session.next_seq
+                        deadline = session.gap_deadlines.get(current_seq)
+                        if deadline is None:
+                            gap_timeout_s = (
+                                session.config.get("gap_timeout_ms", 0) / 1000.0
+                                if session.config
+                                else 0.0
+                            )
+                            deadline = time.monotonic() + gap_timeout_s
+                            session.gap_deadlines[current_seq] = deadline
 
-                # Wait for our turn
-                while session.next_seq < seq:
-                    # Check if current next_seq has a deadline
-                    current_seq = session.next_seq
-                    deadline = session.gap_deadlines.get(current_seq)
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            await self._skip_gap(session)
+                            continue
 
-                    if deadline is None:
-                        # Set deadline for this missing sequence
-                        gap_timeout_s = session.config.get("gap_timeout_ms", 0) / 1000.0 if session.config else 0
-                        deadline = time.monotonic() + gap_timeout_s
-                        session.gap_deadlines[current_seq] = deadline
-
-                    # Wait with timeout
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        # Timeout expired - skip the gap
-                        await self._skip_gap(session)
-                        continue
-
-                    try:
-                        await asyncio.wait_for(session.cond.wait(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        # Check if we should skip the gap
-                        if session.next_seq < seq and session.next_seq in session.gap_deadlines:
-                            if time.monotonic() >= session.gap_deadlines[session.next_seq]:
+                        try:
+                            await asyncio.wait_for(session.cond.wait(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            if (
+                                session.next_seq == current_seq
+                                and time.monotonic() >= session.gap_deadlines.get(current_seq, 0)
+                            ):
                                 await self._skip_gap(session)
-                                continue
-                        # Otherwise loop and wait again
+                except BaseException:
+                    session.pending.pop(seq, None)
+                    if my_fut is not None and not my_fut.done():
+                        my_fut.cancel()
+                    raise
+                finally:
+                    session.pending.pop(seq, None)
 
-                # Our turn now - remove from pending
-                session.pending.pop(seq, None)
+            # 7. Process synchronously in seq order
+            try:
+                status, body = await self._process_event_async(session, payload)
+            except BaseException as exc:
+                if my_fut is not None and not my_fut.done():
+                    my_fut.set_exception(exc)
+                session.cond.notify_all()
+                raise
 
-            # Process the event (now we have the lock and it's our turn)
-            status, body = await self._process_event_sync(session, payload)
-
-            # Store response
             session.responses[seq] = (status, body, canonical)
-
-            # Advance next_seq
             session.next_seq = seq + 1
-
-            # Clean up gap deadline for this seq
             session.gap_deadlines.pop(seq, None)
 
-            # Notify all waiters
-            session.cond.notify_all()
+            if my_fut is not None and not my_fut.done():
+                my_fut.set_result((status, body))
 
+            session.cond.notify_all()
             return status, body
 
     async def _skip_gap(self, session: SessionState) -> None:
-        """Skip a gap in the sequence due to timeout."""
+        """Skip a missing sequence number after gap_timeout_ms expires."""
         missing_seq = session.next_seq
-
-        # Find the next pending sequence
         pending_seqs = [s for s in session.pending.keys() if s > missing_seq]
         if pending_seqs:
             session.next_seq = min(pending_seqs)
         else:
-            # No more pending, just advance by 1
             session.next_seq = missing_seq + 1
-
-        # Clean up deadline
         session.gap_deadlines.pop(missing_seq, None)
-
-        # Notify all waiters that sequence advanced
         session.cond.notify_all()
 
-    async def _process_event_sync(self, session: SessionState, payload: dict) -> Tuple[int, dict]:
-        """
-        Process event synchronously (already holding session.cond).
-        Returns (status_code, response_body).
-        """
+    async def _process_event_async(self, session: SessionState, payload: dict) -> Tuple[int, dict]:
+        """Process a single event in strict seq order while holding session.cond."""
         type_val = payload["type"]
+        seq = payload["seq"]
 
-        # SESSION_START: initialize session config
         if type_val == "SESSION_START":
             config = payload["config"]
             session.config = config
             session.valid_account_ids = {acc["account_id"] for acc in config["accounts"]}
-            # Initialize money session state
-            session.balances = {}
+            session.balances = {
+                acc["account_id"]: acc["balance"] for acc in config["accounts"]
+            }
             session.frozen_accounts = set()
             session.holds_per_hour = {}
             session.open_holds = {}
             session.confirmed_fraud_payees = set()
-            # Rules compilation happens in engine (Step 3)
-            # For Step 1-2, just acknowledge
-            return 200, {"status": "session_started"}
+            session.history = [payload]
+            session.events_by_seq = {seq: payload}
 
-        # SESSION_END: mark session complete
-        if type_val == "SESSION_END":
-            # Append to history
-            session.history.append({
-                "type": payload["type"],
-                "seq": payload["seq"],
-            })
-            return 200, {"status": "session_ended"}
+            raw_rules = config.get("rules", {})
+            default_obj = raw_rules.get("default") or {"decision": "APPROVE", "reason": "NONE"}
+            try:
+                session.ruleset = await compile_ruleset(raw_rules)
+            except CompilationError:
+                session.ruleset = {
+                    "version": raw_rules.get("version", ""),
+                    "default": {
+                        "decision": default_obj.get("decision", "APPROVE"),
+                        "reason": default_obj.get("reason", "NONE"),
+                    },
+                    "rules": [],
+                }
+                return 422, {"error": "COMPILATION_FAILED"}
 
-        # RULES_UPDATE: update rules
-        if type_val == "RULES_UPDATE":
-            # Rules compilation placeholder
-            session.history.append({
-                "type": event_val,
-                "seq": payload["seq"],
-            })
-            return 200, {"status": "rules_updated"}
+            return 200, _ack_body()
 
-        # For all other events, ensure session has been started
         if session.config is None:
             return 400, {"error": "UNKNOWN_SESSION"}
 
-        # Check event type and route accordingly
-        event_type = payload.get("type", "")
+        if type_val == "RULES_UPDATE":
+            session.events_by_seq[seq] = payload
+            session.history.append(payload)
+            try:
+                compiled = await compile_ruleset(payload["rules"])
+                session.ruleset = compiled
+            except CompilationError:
+                return 422, {"error": "COMPILATION_FAILED"}
+            return 200, _ack_body()
 
-        # Non-money events
-        non_money_types = {
-            "SESSION_START", "SESSION_END", "RULES_UPDATE",
-            "LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET",
-            "BENEFICIARY_ADD", "ANALYST_VERDICT"
-        }
+        if type_val == "ANALYST_VERDICT":
+            result = process_analyst_verdict(
+                session,
+                payload["ref_seq"],
+                payload["verdict"],
+                event=payload,
+            )
+            return 200, result
 
-        if event_type in non_money_types:
-            # Use NightWatchEngine for side-effect processing
-            from app.engine import NightWatchEngine
+        if type_val in ("SESSION_END", "LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BENEFICIARY_ADD"):
+            session.events_by_seq[seq] = payload
+            session.history.append(payload)
+            return 200, _ack_body()
+
+        if type_val in MONEY_EVENT_TYPES:
             engine = NightWatchEngine(session)
-            result = engine.process_non_money_event(event_type)
+            result = engine.run_pipeline(payload, session.ruleset)
+            return 200, result
 
-            # Store in events_by_seq for ANALYST_VERDICT reference
-            session.events_by_seq[payload["seq"]] = payload
-
-            # Append to history
-            session.history.append({
-                "type": event_type,
-                "seq": payload["seq"],
-            })
-
-            return result.get("status", 200), {"status": result.get("decision", "ACK")}
-
-        # Money events: TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN
-        if event_type in ("TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY", "SALARY_CREDIT", "REMITTANCE_IN"):
-            # Use the full 7-step pipeline
-            from app.engine import NightWatchEngine
-            engine = NightWatchEngine(session)
-
-            # Run the pipeline
-            result = engine.run_pipeline(payload, [])  # enabled_rules will come from ruleset
-
-            # Append to history (already done inside run_pipeline)
-            # But also store here for consistency
-            session.history.append({
-                "type": event_type,
-                "seq": payload["seq"],
-                "account_id": payload.get("account_id", ""),
-                "amount": payload.get("amount", 0),
-                "decision": result.get("decision"),
-            })
-
-            return result.get("status", 200), result
-
-        # Fallback
-        return 200, {"status": "accepted"}
+        return 400, {"error": "UNKNOWN_TYPE"}
 
     def _error_response(self, error_code: str) -> Tuple[int, dict]:
         """Convert error code to (status, body)."""
-        # Map error codes to HTTP status
+        code = error_code.split(":")[0] if ":" in error_code else error_code
         status_map = {
             "MALFORMED_JSON": 400,
             "MISSING_FIELD": 400,
@@ -278,9 +294,7 @@ class SessionManager:
             "STALE_SEQ": 409,
             "COMPILATION_FAILED": 422,
         }
-        status = status_map.get(error_code, 400)
-        # Extract just the code part for error response
-        code = error_code.split(":")[0] if ":" in error_code else error_code
+        status = status_map.get(code, 400)
         return status, {"error": code}
 
 

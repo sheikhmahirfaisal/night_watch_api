@@ -25,7 +25,7 @@ def main():
     print(f"\nReplaying Night 0 against {url}/decide...")
     # Load Night 0
     try:
-        with open("Night_Watch_Night_0.json", "r") as f:
+        with open("contest_docs/Night_Watch_Night_0.json", "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception as e:
         print(f"Could not load Night_Watch_Night_0.json: {e}")
